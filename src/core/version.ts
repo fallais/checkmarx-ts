@@ -1,2 +1,2 @@
 /** Package version, surfaced in the default `User-Agent` header. */
-export const VERSION = '0.3.4';
+export const VERSION = '0.4.0';
