@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { Agent, FormData, ProxyAgent, fetch, type Dispatcher } from 'undici';
 import type { Configuration } from './configuration.js';
 import { CxError } from './errors.js';
-import { ACCEPTED, CREATED, NO_CONTENT, OK, UNAUTHORIZED } from './httpStatus.js';
+import { ACCEPTED, CREATED, FORBIDDEN, NO_CONTENT, OK, UNAUTHORIZED } from './httpStatus.js';
 import type { Logger } from './logger.js';
 import { createConsoleLogger, silentLogger } from './logger.js';
 import { RateLimiter } from './rateLimiter.js';
@@ -118,25 +118,64 @@ export function createTokenRequestData(configuration: Configuration): Record<str
   });
 }
 
+export interface AccessToken {
+  accessToken: string;
+  /** Lifetime in seconds, as reported by the identity provider's `expires_in`. */
+  expiresIn?: number;
+}
+
+/** How long before the reported expiry a token is renewed, at most. */
+const TOKEN_EXPIRY_MARGIN_SECONDS = 60;
+
 export class TokenManager {
   private currentToken: string | undefined;
+  /** Epoch milliseconds after which the cached token is renewed before use. */
+  private renewAt: number | undefined;
   private inFlight: Promise<string> | undefined;
 
-  constructor(private readonly tokenRefreshFunc: () => Promise<string>) {}
+  /**
+   * @param tokenRefreshFunc Fetches a new token. Returning a bare string means the
+   *   lifetime is unknown, so the token is only renewed when the server rejects it.
+   * @param now Clock, injectable for tests.
+   */
+  constructor(
+    private readonly tokenRefreshFunc: () => Promise<string | AccessToken>,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
 
+  /** Returns the cached token, renewing it first when missing or about to expire. */
   async getToken(): Promise<string> {
-    if (this.currentToken === undefined) {
-      await this.refreshToken();
+    if (
+      this.currentToken === undefined ||
+      (this.renewAt !== undefined && this.now() >= this.renewAt)
+    ) {
+      return this.refreshToken();
     }
-    return this.currentToken as string;
+    return this.currentToken;
   }
 
-  /** Concurrent callers share a single refresh rather than stampeding the IdP. */
-  async refreshToken(): Promise<void> {
-    this.inFlight ??= this.tokenRefreshFunc().finally(() => {
-      this.inFlight = undefined;
-    });
-    this.currentToken = await this.inFlight;
+  /**
+   * Fetches a new token and caches it. Concurrent callers share a single refresh
+   * rather than stampeding the IdP.
+   */
+  refreshToken(): Promise<string> {
+    this.inFlight ??= this.tokenRefreshFunc()
+      .then((result) => {
+        const { accessToken, expiresIn } =
+          typeof result === 'string' ? { accessToken: result, expiresIn: undefined } : result;
+        this.currentToken = accessToken;
+        this.renewAt =
+          expiresIn !== undefined && Number.isFinite(expiresIn) && expiresIn > 0
+            ? // Short-lived tokens get half their lifetime as margin, so they are not
+              // renewed on every request.
+              this.now() + (expiresIn - Math.min(TOKEN_EXPIRY_MARGIN_SECONDS, expiresIn / 2)) * 1000
+            : undefined;
+        return accessToken;
+      })
+      .finally(() => {
+        this.inFlight = undefined;
+      });
+    return this.inFlight;
   }
 }
 
@@ -192,7 +231,7 @@ export class ApiClient {
 
     this.dispatcher = createDispatcher(configuration);
     this.tokenReqData = createTokenRequestData(configuration);
-    this.tokenManager = new TokenManager(() => this.refreshToken());
+    this.tokenManager = new TokenManager(() => this.fetchToken());
 
     const capacity = configuration.rateLimitCapacity;
     const refillRate =
@@ -200,7 +239,15 @@ export class ApiClient {
     this.rateLimiter = new RateLimiter(capacity, refillRate, this.logger);
   }
 
-  async refreshToken(): Promise<string> {
+  /**
+   * Fetches a new access token and caches it, so the following requests use it.
+   * Requests already renew the token on their own; call this only to force it.
+   */
+  refreshToken(): Promise<string> {
+    return this.tokenManager.refreshToken();
+  }
+
+  private async fetchToken(): Promise<AccessToken> {
     const tokenUrl = this.configuration.tokenUrl;
     if (!tokenUrl) {
       throw new CxError('No token_url configured', 0);
@@ -221,26 +268,42 @@ export class ApiClient {
     if (response.status < 200 || response.status >= 300) {
       throw new CxError(`Failed to obtain access token: ${text}`, response.status);
     }
-    const payload = JSON.parse(text) as { access_token?: string };
+    const payload = JSON.parse(text) as { access_token?: string; expires_in?: number | string };
     if (!payload.access_token) {
       throw new CxError(
         'Access token missing from the identity provider response',
         response.status,
       );
     }
-    return payload.access_token;
+    const expiresIn = Number(payload.expires_in);
+    return {
+      accessToken: payload.access_token,
+      expiresIn: Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : undefined,
+    };
   }
 
-  /** Retries on 401 (after refreshing the token), 5xx, and 429. */
+  /**
+   * Retries on 401 (after refreshing the token), 5xx, and 429. A 403 refreshes the
+   * token and retries once, since some gateways answer an expired token with 403
+   * rather than 401; a second 403 is a real permission error and is thrown.
+   */
   async callApi(options: CallApiOptions): Promise<CxResponse> {
     const maxRetries = this.configuration.maxRetries;
     let retries = 0;
+    let retriedForbidden = false;
 
     for (;;) {
       const headers = { ...(options.headers ?? {}) };
       headers['Authorization'] = `Bearer ${await this.tokenManager.getToken()}`;
 
       const response = await this.sendRequest({ ...options, headers });
+
+      if (response.statusCode === FORBIDDEN && !retriedForbidden) {
+        retriedForbidden = true;
+        this.logger.debug('Forbidden (403), refreshing the access token and retrying once...');
+        await this.tokenManager.refreshToken();
+        continue;
+      }
 
       if (response.statusCode === UNAUTHORIZED) {
         if (retries < maxRetries) {
