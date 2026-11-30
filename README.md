@@ -94,6 +94,21 @@ Everything is also reachable from the root entry point:
 import { sast, sca, CxError } from 'checkmarx-ts';
 ```
 
+The errors (`CxError`, `NotFoundError`, `BadRequestError`) are exported from every entry point,
+and `instanceof` matches whichever entry point, ESM or CommonJS, the error was thrown from:
+
+```ts
+import { CxError, ProjectsApi } from 'checkmarx-ts/sast';
+
+try {
+  await projects.getProjectDetailsById(42);
+} catch (error) {
+  if (error instanceof CxError && error.code === 404) {
+    // ...
+  }
+}
+```
+
 ## Configuration
 
 Configuration is always explicit. The SDK never reads a config file, never reads the
