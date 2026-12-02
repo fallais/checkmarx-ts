@@ -9,7 +9,7 @@ declarations.
 npm install checkmarx-ts
 ```
 
-Requires Node.js 20 or newer.
+Requires Node.js 22.19 or newer.
 
 ## Quick start
 

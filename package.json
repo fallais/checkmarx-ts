@@ -1,6 +1,6 @@
 {
   "name": "checkmarx-ts",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "TypeScript SDK for the Checkmarx SAST and SCA REST APIs",
   "keywords": [
     "checkmarx",
@@ -50,7 +50,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "build": "tsup",
@@ -64,7 +64,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "undici": "^7.16.0"
+    "undici": "^8.14.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.0",
